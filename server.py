@@ -45,7 +45,7 @@ import setup_manager
 import startup
 import version
 from audio_engine import AudioEngine, list_devices, resolve_devices
-from brain import Brain, BrainError, fallback_suggestions
+from brain import Brain, BrainError, estimate_tokens, fallback_suggestions, truncate_to_tokens
 from transcriber import Transcriber
 from voice_input import (
     GlobalHotkey,
@@ -2758,17 +2758,37 @@ $speaker.Dispose()
         return lines
 
     @staticmethod
-    def _chunk_lines(lines: list[str], limit: int = 6500) -> list[str]:
+    def _chunk_lines(lines: list[str], max_tokens: int = 3200) -> list[str]:
         chunks: list[str] = []
         current: list[str] = []
-        size = 0
+        tokens = 0
         for line in lines:
-            if current and size + len(line) + 1 > limit:
+            piece = truncate_to_tokens(line, max_tokens)
+            cost = estimate_tokens(piece)
+            if current and tokens + cost + 1 > max_tokens:
                 chunks.append("\n".join(current))
                 current = []
-                size = 0
-            current.append(line)
-            size += len(line) + 1
+                tokens = 0
+            current.append(piece)
+            tokens += cost + 1
+        if current:
+            chunks.append("\n".join(current))
+        return chunks
+
+    @staticmethod
+    def _chunk_text(text: str, max_tokens: int = 3200) -> list[str]:
+        chunks: list[str] = []
+        current: list[str] = []
+        tokens = 0
+        for line in str(text or "").splitlines():
+            piece = truncate_to_tokens(line, max_tokens)
+            cost = estimate_tokens(piece)
+            if current and tokens + cost + 1 > max_tokens:
+                chunks.append("\n".join(current))
+                current = []
+                tokens = 0
+            current.append(piece)
+            tokens += cost + 1
         if current:
             chunks.append("\n".join(current))
         return chunks
@@ -2991,7 +3011,11 @@ $speaker.Dispose()
             context = str(self.settings.get("meeting_context", "") or "")
             language = str(self.settings.get("meeting_notes_language", "zh") or "zh")
             full = "\n".join(lines)
-            chunks = self._chunk_lines(lines) if len(full) > 12000 else [full]
+            chunks = (
+                self._chunk_lines(lines, 3200)
+                if estimate_tokens(full) > 3200
+                else [full]
+            )
             if len(chunks) > 1:
                 summaries = []
                 for index, chunk in enumerate(chunks):
@@ -3004,10 +3028,33 @@ $speaker.Dispose()
                         "chunks": len(chunks),
                     }
                     self.bus.publish({"type": "meeting_notes", "data": self.meeting_notes})
-                source = "\n\n".join(summaries)[:24000]
+                combined = "\n\n".join(summaries)
+                # Condense the part summaries again when there are many parts;
+                # the final model call only has an 8k-token context window.
+                for _round in range(2):
+                    if estimate_tokens(combined) <= 3000:
+                        break
+                    compact: list[str] = []
+                    for part in self._chunk_text(combined, 2800):
+                        piece = self.brain.meeting_chunk_summary(part, language)
+                        if piece:
+                            compact.append(piece)
+                    if not compact:
+                        break
+                    combined = "\n\n".join(compact)
+                source = truncate_to_tokens(combined, 3000)
             else:
-                source = full
-            notes = self.brain.meeting_notes(source, context, language)
+                source = truncate_to_tokens(full, 3000)
+            try:
+                notes = self.brain.meeting_notes(source, context, language)
+            except BrainError as exc:
+                if "context" not in str(exc).lower() and "token" not in str(exc).lower():
+                    raise
+                notes = self.brain.meeting_notes(
+                    truncate_to_tokens(source, 1800),
+                    truncate_to_tokens(context, 300),
+                    language,
+                )
             if not str(notes.get("summary", "") or "").strip():
                 points = notes.get("key_points") or []
                 notes["summary"] = "；".join(str(p) for p in points[:3]) if points else "本次会议没有足够内容生成摘要。"

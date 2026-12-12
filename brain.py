@@ -20,6 +20,56 @@ import log_utils
 import models
 
 OLLAMA_PID_PATH = config.DATA_DIR / "ollama.pid"
+MODEL_CONTEXT_TOKENS = 8192
+
+
+def estimate_tokens(text: str) -> int:
+    """Conservative token estimate: CJK ~1 token/char, ASCII ~4 chars/token."""
+    value = str(text or "")
+    cjk = sum(1 for char in value if ord(char) >= 0x2E80)
+    other = max(0, len(value) - cjk)
+    return int(cjk + (other + 3) // 4)
+
+
+def truncate_to_tokens(text: str, max_tokens: int, keep_tail: bool = True) -> str:
+    """Trim long text while preserving both the opening and the conclusion."""
+    value = str(text or "")
+    limit = max(50, int(max_tokens))
+    if estimate_tokens(value) <= limit:
+        return value
+    if not keep_tail:
+        head: list[str] = []
+        cost = 0.0
+        for char in value:
+            step = 1.0 if ord(char) >= 0x2E80 else 0.25
+            if cost + step > limit:
+                break
+            head.append(char)
+            cost += step
+        return "".join(head)
+    marker = "\n\n[...middle omitted...]\n\n"
+    head_budget = max(20, int(limit * 0.58))
+    tail_budget = max(20, limit - head_budget - 12)
+    head_chars: list[str] = []
+    cost = 0.0
+    for char in value:
+        step = 1.0 if ord(char) >= 0x2E80 else 0.25
+        if cost + step > head_budget:
+            break
+        head_chars.append(char)
+        cost += step
+    tail_chars: list[str] = []
+    cost = 0.0
+    for char in reversed(value):
+        step = 1.0 if ord(char) >= 0x2E80 else 0.25
+        if cost + step > tail_budget:
+            break
+        tail_chars.append(char)
+        cost += step
+    tail_chars.reverse()
+    result = "".join(head_chars) + marker + "".join(tail_chars)
+    return result if estimate_tokens(result) <= limit + 20 else result[: max(80, limit)]
+
 
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
@@ -1046,18 +1096,18 @@ class Brain:
     def meeting_chunk_summary(self, text: str, language: str = "zh") -> str:
         label = _meeting_language_label(language)
         vocabulary = self._terminology_block("meeting")
+        system = (
+            f"You are a meeting secretary. Summarize this section of a meeting transcript in {label}. "
+            "Keep names, numbers, decisions and action items. Use short bullet points. "
+            "Do not invent anything. Output only the bullets."
+            + vocabulary
+        )
+        prompt_budget = MODEL_CONTEXT_TOKENS - 700 - 500
+        text_budget = max(600, prompt_budget - estimate_tokens(system))
         content = self.chat(
             [
-                {
-                    "role": "system",
-                    "content": (
-                        f"You are a meeting secretary. Summarize this section of a meeting transcript in {label}. "
-                        "Keep names, numbers, decisions and action items. Use short bullet points. "
-                        "Do not invent anything. Output only the bullets."
-                        + vocabulary
-                    ),
-                },
-                {"role": "user", "content": text[:9000]},
+                {"role": "system", "content": system},
+                {"role": "user", "content": truncate_to_tokens(text, text_budget)},
             ],
             temperature=0.2,
             max_tokens=700,
@@ -1112,18 +1162,47 @@ Rules:
 - Preserve names, product names and terminology.
 Return JSON only in the required shape."""
         system += self._terminology_block("meeting")
-        user = f"CONTEXT:\n{context.strip() or '(none)'}\n\nTRANSCRIPT:\n{transcript[:24000]}"
-        started = time.perf_counter()
-        content = self.chat(
-            [
-                {"role": "system", "content": system},
-                {"role": "user", "content": user},
-            ],
-            temperature=0.25,
-            max_tokens=1800,
-            timeout=150.0,
-            format_schema=schema,
+        context = truncate_to_tokens(context.strip(), 500)
+        prompt_budget = MODEL_CONTEXT_TOKENS - 1800 - 700
+        transcript_budget = max(
+            600,
+            prompt_budget - estimate_tokens(system) - 600 - estimate_tokens(context),
         )
+        transcript = truncate_to_tokens(transcript, transcript_budget)
+
+        def build_user() -> str:
+            return f"CONTEXT:\n{context or '(none)'}\n\nTRANSCRIPT:\n{transcript}"
+
+        started = time.perf_counter()
+        try:
+            content = self.chat(
+                [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": build_user()},
+                ],
+                temperature=0.25,
+                max_tokens=1800,
+                timeout=150.0,
+                format_schema=schema,
+            )
+        except BrainError as exc:
+            message = str(exc).lower()
+            if "context" not in message and "token" not in message:
+                raise
+            # The requested model context can be smaller than expected. Retry
+            # with a much smaller prompt instead of surfacing HTTP 400.
+            context = truncate_to_tokens(context, 300)
+            transcript = truncate_to_tokens(transcript, max(500, estimate_tokens(transcript) // 2))
+            content = self.chat(
+                [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": build_user()},
+                ],
+                temperature=0.25,
+                max_tokens=1600,
+                timeout=150.0,
+                format_schema=schema,
+            )
         obj = _json_object(content)
         def strings(key: str) -> list[str]:
             value = obj.get(key, [])
